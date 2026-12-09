@@ -1,0 +1,3219 @@
+---
+title: "Building the HUMAN Ring Trial MS/MS spectral library"
+author: "Andres Martinez Bilesio"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+editor: source
+execute:
+  warning: true
+  message: true
+---
+
+# Introduction
+
+The purpose of this document is to build the reference spectral library of the
+HUMAN Metabolomics Ring Trial using exclusively the Bioconductor
+RforMassSpectrometry ecosystem.
+
+The final library will be stored as a `CompDb` SQLite database containing
+
+- compound annotations,
+- MS/MS spectra,
+- acquisition metadata,
+- laboratory-specific metadata.
+
+The resulting database constitutes the master representation of the Ring Trial
+spectral library and can later be exported to external formats such as MSP or
+MassBank.
+
+The workflow implemented in this document follows the strategy proposed in the
+official `CompoundDb` vignette while adapting it to the specific needs of the
+Ring Trial.
+
+# Required packages and maintenance
+
+```{r}
+
+# Packages
+
+library(CompoundDb)
+
+library(Spectra)
+
+library(AnnotationFilter)
+
+library(readxl)
+
+library(RSQLite)
+
+library(dplyr)
+
+library(stringr)
+
+library(purrr)
+
+library(tibble)
+
+```
+
+```{r}
+
+# Restore the R environment for the HUMAN Ring Trial workflow
+
+## Load the project environment
+
+renv::load()
+
+## Check project status
+
+renv::project()
+
+.libPaths()
+
+renv::status()
+
+## Restore the environment (use this after cloning the repository or when the local renv library needs to be synchronized with renv.lock)
+
+renv::restore()
+
+```
+
+# Project structure
+
+```{r}
+
+# Project directories 
+
+project_dir <- here::here()
+
+library_dir <- file.path(
+    project_dir,
+    "3_library_generation"
+)
+
+provenance_file <- file.path(
+    library_dir,
+    "spectral_library_provenance.xlsx"
+)
+
+# mzML directories
+
+data_dir <- file.path(
+    project_dir,
+    "1_preprocessing"
+) # PATH/TO/METASCI_DATA
+
+if (!dir.exists(data_dir)) {
+    stop(
+        paste0(
+            "The data directory does not exist:\n",
+            data_dir,
+            "\n\n",
+            "Please configure 'data_dir'"
+        )
+    )
+}
+
+mzml_dirs <- list(
+    AFEKTA =
+        file.path(
+            data_dir,
+            "AFEKTA"
+        ),
+    CEMBIO =
+        file.path(
+            data_dir,
+            "CEMBIO"
+        ),
+    HMGU =
+        file.path(
+            data_dir,
+            "HMGU"
+        ),
+    ICL =
+        file.path(
+            data_dir,
+            "ICL"
+        ),
+    AUTH =
+        file.path(
+            data_dir,
+            "AUTH"
+        )
+)
+
+purrr::iwalk(
+    mzml_dirs,
+    function(path, name) {
+        if (!dir.exists(path)) {
+            stop(
+                paste0(
+                    "Missing mzML directory for ",
+                    name,
+                    ":\n",
+                    path
+                )
+            )
+        }
+    }
+)
+
+```
+
+# Curate "provenance" table
+
+```{r}
+
+# Read "provenance" table
+
+provenance <- read_excel(provenance_file)
+
+provenance
+
+glimpse(provenance)
+
+```
+
+```{r}
+
+# Clean redundant "provenance" entries
+
+csi_check <-
+    provenance |>
+    dplyr::group_by(
+        compound,
+        adduct,
+        method,
+        pass,
+        file,
+        feature_id
+    ) |>
+    dplyr::summarise(
+        n_csi_values = dplyr::n_distinct(csi_score),
+        csi_min = min(csi_score, na.rm = TRUE),
+        csi_max = max(csi_score, na.rm = TRUE),
+        .groups = "drop"
+    ) |>
+    dplyr::filter(n_csi_values > 1)
+
+csi_check
+
+provenance_clean <-
+    provenance |>
+    # Define each feature within its experimental context
+    dplyr::group_by(
+        compound,
+        adduct,
+        method,
+        pass,
+        file,
+        feature_id
+    ) |>
+    # Check that each feature has a single "csi_score"
+    dplyr::mutate(
+        .feature_csi_score = max(csi_score, na.rm = TRUE)
+    ) |>
+    dplyr::ungroup() |>
+    # Compare different "feature_id" entries within the same "compound" + "adduct" + "method" + "pass" + "file" group    
+    dplyr::group_by(
+        compound,
+        adduct,
+        method,
+        pass,
+        file
+    ) |>
+    dplyr::mutate(
+        .best_csi_score = max(.feature_csi_score, na.rm = TRUE)
+    ) |>
+    dplyr::ungroup() |>
+    # Keep all rows belonging to the "feature_id" with the highest "csi_score"    
+    dplyr::filter(
+        .feature_csi_score == .best_csi_score
+    ) |>
+    # Remove temporary columns
+    dplyr::select(
+        -.feature_csi_score,
+        -.best_csi_score
+    )
+
+cat("Original rows:", nrow(provenance), "\n")
+cat("Cleaned rows :", nrow(provenance_clean), "\n")
+cat("Rows removed :", nrow(provenance) - nrow(provenance_clean), "\n")
+
+redundant_features <-
+    provenance |>
+    dplyr::group_by(
+        compound,
+        adduct,
+        method,
+        pass,
+        file,
+        feature_id
+    ) |>
+    dplyr::summarise(
+        csi_score = max(csi_score, na.rm = TRUE),
+        n_rows = dplyr::n(),
+        .groups = "drop"
+    ) |>
+    dplyr::group_by(
+        compound,
+        adduct,
+        method,
+        pass,
+        file
+    ) |>
+    dplyr::mutate(
+        best_csi_score = max(csi_score, na.rm = TRUE),
+        redundant = csi_score < best_csi_score
+    ) |>
+    dplyr::ungroup() |>
+    dplyr::filter(redundant)
+
+redundant_features
+
+n_redundant_features <-
+    nrow(redundant_features)
+
+n_rows_removed <-
+    sum(redundant_features$n_rows)
+
+cat(
+    "Redundant features:", n_redundant_features, "\n",
+    "Rows removed:", n_rows_removed, "\n"
+)
+
+redundant_features |>
+    dplyr::select(
+        compound,
+        adduct,
+        method,
+        pass,
+        file,
+        feature_id,
+        csi_score,
+        best_csi_score,
+        n_rows
+    )
+
+provenance |>
+    dplyr::filter(
+        lab == "icl",
+        compound == "glutathione",
+        file == "C_1_neg_007_Human Endosome_1.1_MS2.mzML"
+    ) |>
+    dplyr::select(
+        compound,
+        adduct,
+        method,
+        pass,
+        feature_id,
+        scan_index,
+        acquisition_num,
+        rt_sec,
+        csi_score
+    )
+
+provenance_clean |>
+    dplyr::filter(
+        lab == "icl",
+        compound == "glutathione",
+        file == "C_1_neg_007_Human Endosome_1.1_MS2.mzML"
+    ) |>
+    dplyr::select(
+        compound,
+        adduct,
+        method,
+        pass,
+        feature_id,
+        scan_index,
+        acquisition_num,
+        rt_sec,
+        csi_score
+    )
+
+provenance <- provenance_clean
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(csi_check, provenance_clean, redundant_features, n_redundant_features, n_rows_removed)
+
+```
+
+# Quality control
+
+```{r}
+
+required_columns <- c(
+    "lab",
+    "file_mixture",
+    "true_mixture",
+    "mislabeled",
+    "compound",
+    "target_InChIKey",
+    "inchikey_2d",
+    "sirius_structure",
+    "molecular_formula",
+    "adduct",
+    "method",
+    "pass",
+    "feature_id",
+    "file",
+    "scan_index",
+    "acquisition_num",
+    "rt_sec",
+    "precursor_mz_raw",
+    "precursor_mz_med",
+    "collision_energy",
+    "n_peaks",
+    "polarity",
+    "csi_score"
+)
+
+missing_columns <-
+    setdiff(
+        required_columns,
+        colnames(provenance)
+    )
+
+if(length(missing_columns) > 0){
+    stop(
+        paste(
+            "Missing columns:",
+            paste(
+                missing_columns,
+                collapse=", "
+            )
+        )
+    )
+}
+
+nrow(provenance)
+length(unique(provenance$compound))
+table(provenance$lab)
+table(provenance$polarity)
+table(provenance$method)
+table(provenance$true_mixture)
+table(provenance$collision_energy)
+length(unique(provenance$scan_index))
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(required_columns, missing_columns)
+
+```
+
+# Enrich "provenance" table with information from the "standards" table and the "ring_trial_setups_summary" table
+
+## Enrich "provenance" table with information from the "standards" table
+
+```{r}
+
+# "standards" file path
+
+standards_file <- file.path(
+    data_dir,
+    "standards_extended_with_classes.xlsx"
+)
+
+```
+
+```{r}
+
+# Read "standards" table (column names are located in the second row of the Excel file)
+
+standards <-
+    read_excel(
+        standards_file,
+        skip = 1
+    )
+
+# Columns to import from "standards"
+
+standards_annotation_columns <- c(
+    "InChIKey",
+    "ChEBI",
+    "KEGG",
+    "HMDB",
+    "LipidMaps",
+    "SMILES",
+    "InChI",
+    "M",
+    "classes"
+)
+
+# Check that all required columns are present
+
+missing_standards_columns <-
+    setdiff(
+        standards_annotation_columns,
+        colnames(standards)
+    )
+
+if (length(missing_standards_columns) > 0) {
+    stop(
+        paste(
+            "The following columns are missing from standards.xlsx:",
+            paste(
+                missing_standards_columns,
+                collapse = ", "
+            )
+        )
+    )
+}
+
+# Check uniqueness of "InChIKey" in "standards" (if several standard records share the same "InChIKey", prefer the record containing an "HMDB" identifier)
+
+duplicate_standards_inchikey <-
+    standards |>
+    dplyr::group_by(InChIKey) |>
+    dplyr::filter(dplyr::n() > 1) |>
+    dplyr::ungroup()
+
+duplicate_standards_inchikey
+
+# Keep only the required annotation columns, removing duplicated "InChIKey"
+
+standards_annotations <-
+    standards |>
+    dplyr::select(
+        dplyr::all_of(
+            standards_annotation_columns
+        )
+    ) |>
+    dplyr::filter(
+        !HMDB %in% c(
+            "HMDB0060079",
+            "HMDB0000805",
+            "HMDB0029881"
+        )
+    ) |>
+    dplyr::group_by(InChIKey) |>
+    dplyr::filter(
+        if (any(!is.na(HMDB))) {
+            !is.na(HMDB)
+        } else {
+            TRUE
+        }
+    ) |>
+    dplyr::ungroup()
+
+# Re-check uniqueness of "InChIKey" in "standards" after cleaning
+
+duplicate_standards_inchikey <-
+    standards_annotations |>
+    dplyr::group_by(InChIKey) |>
+    dplyr::filter(dplyr::n() > 1) |>
+    dplyr::ungroup()
+
+duplicate_standards_inchikey
+
+if (nrow(duplicate_standards_inchikey) > 0) {
+    stop(
+        paste(
+            "The standards table contains duplicated InChIKeys with different annotations.",
+            "The join may generate multiple rows per provenance entry.",
+            "Resolve these duplicates before joining with provenance.",
+            paste(
+                duplicate_standards_inchikey$InChIKey,
+                collapse = ", "
+            )
+        )
+    )
+}
+
+# Add standards annotations to "provenance"
+
+provenance <-
+    provenance |>
+    dplyr::left_join(
+        standards_annotations,
+        by = c(
+            "target_InChIKey" = "InChIKey"
+        )
+    )
+
+# Check the enrichment
+
+provenance |>
+    dplyr::select(
+        target_InChIKey,
+        ChEBI,
+        KEGG,
+        HMDB,
+        LipidMaps,
+        SMILES,
+        InChI,
+        M,
+        classes
+    ) |>
+    head()
+
+n_total <-
+    sum(
+        !is.na(provenance$target_InChIKey)
+    )
+
+n_total
+
+n_matched <-
+    sum(
+        provenance$target_InChIKey %in%
+        standards$InChIKey
+    )
+
+n_matched
+
+unmatched_inchikeys <-
+    provenance |>
+    dplyr::filter(
+        !is.na(target_InChIKey),
+        !target_InChIKey %in% standards$InChIKey
+    ) |>
+    dplyr::distinct(
+        target_InChIKey
+    )
+
+unmatched_inchikeys
+
+```
+
+## Enrich "provenance" table with laboratory setup information from the "ring_trial_setups_summary" table
+
+```{r}
+
+# "ring_trial_setups_summary" file path
+
+ring_trial_setups_summary_file <- file.path(
+    data_dir,
+    "Ring_trial_setups_summary.xlsx"
+)
+
+```
+
+```{r}
+
+# Read laboratory setup information
+
+ring_trial_setups_summary <-
+    read_excel(
+        ring_trial_setups_summary_file
+    )
+
+# Inspect the table
+
+ring_trial_setups_summary
+glimpse(ring_trial_setups_summary)
+
+# Check required key
+
+if (!"lab" %in% colnames(ring_trial_setups_summary)) {
+    stop(
+        "The Ring_trial_setups_summary table does not contain a 'lab' column."
+    )
+}
+
+if (!"lab" %in% colnames(provenance)) {
+    stop(
+        "The provenance table does not contain a 'lab' column."
+    )
+}
+
+# Check uniqueness of laboratory information
+
+duplicate_labs <-
+    ring_trial_setups_summary |>
+    dplyr::count(lab) |>
+    dplyr::filter(n > 1)
+
+if (nrow(duplicate_labs) > 0) {
+    warning(
+        paste(
+            "The Ring_trial_setups_summary table contains more than one row for the following laboratories:",
+            paste(
+                duplicate_labs$lab,
+                collapse = ", "
+            )
+        )
+    )
+}
+
+# Add laboratory setup information to "provenance" table
+
+provenance <-
+    provenance |>
+    dplyr::left_join(
+        ring_trial_setups_summary,
+        by = "lab"
+    )
+
+# Checking
+
+glimpse(provenance)
+
+head(provenance)
+
+setup_columns <-
+    setdiff(
+        colnames(ring_trial_setups_summary),
+        "lab"
+    )
+
+setup_columns
+
+all(
+    setup_columns %in%
+    colnames(provenance)
+)
+
+provenance |>
+    dplyr::distinct(lab) 
+
+ring_trial_setups_summary |>
+    dplyr::distinct(lab)
+
+unmatched_labs <-
+    ring_trial_setups_summary |>
+    dplyr::filter(
+        !lab %in% provenance$lab
+    ) |>
+    dplyr::distinct(lab)
+
+unmatched_labs
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(standards_file, standards, standards_annotation_columns, missing_standards_columns, standards_annotations, duplicate_standards_inchikey, n_total, n_matched, unmatched_inchikeys)
+
+rm(ring_trial_setups_summary_file, ring_trial_setups_summary, duplicate_labs, setup_columns, unmatched_labs)
+
+```
+
+# Adapt "provenance" table column names/content/format to CompoundDb and MsBackendCompDb conventions
+
+```{r}
+
+provenance <-
+    provenance |>
+    dplyr::mutate(
+        predicted = FALSE
+    )
+
+# Add "instrument_type"
+
+provenance <-
+    provenance |>
+    dplyr::mutate(
+        instrument_type = "LC-ESI-QTOF"
+    )
+
+# Add "synonyms"
+
+provenance <-
+    provenance |>
+    dplyr::mutate(
+        synonyms = sirius_structure
+    )
+
+# Rename columns to Spectra conventions
+
+provenance <-
+    provenance |>
+    dplyr::rename(
+        rtime = rt_sec,
+        acquisitionNum = acquisition_num,
+        scanIndex = scan_index,
+        inchi = InChI,
+        instrument = LC_instrument,
+        name = compound, # ChEBI names 
+        formula = molecular_formula,
+        inchikey = target_InChIKey,
+        exactmass = M,
+        compound_class = classes
+    )
+
+# Convert "exactmass" to CompDb-compatible numeric values
+
+provenance <-
+    provenance |>
+    dplyr::mutate(
+        exactmass = as.numeric(exactmass)
+    )
+
+```
+
+# Locate mzML files
+
+```{r}
+
+find_mzml_file <- function(
+    lab,
+    mzml_name,
+    polarity,
+    mzml_dirs
+) {
+    lab <- tolower(lab)
+    directory <- switch(
+        lab,
+        afekta = mzml_dirs$AFEKTA,
+        cembio = mzml_dirs$CEMBIO,
+        hmgu = mzml_dirs$HMGU,
+        icl = mzml_dirs$ICL,
+        auth = mzml_dirs$AUTH,
+        stop(
+            "Unknown laboratory: ",
+            lab
+        )
+    )
+    candidate <- file.path(
+        directory,
+        mzml_name
+    )
+    if (!file.exists(candidate)) {
+        stop(
+            "File not found: ",
+            candidate
+        )
+    }
+    candidate
+}
+
+```
+
+```{r}
+
+# Absolute mzML path
+
+provenance$mzml_path <-
+    purrr::pmap_chr(
+        list(
+            provenance$lab,
+            provenance$file,
+            provenance$polarity
+        ),
+        find_mzml_file,
+        mzml_dirs = mzml_dirs
+    )
+
+head(provenance$mzml_path)
+
+stopifnot(
+    all(file.exists(provenance$mzml_path))
+)
+message(
+    "Successfully located ",
+    nrow(provenance),
+    " mzML files."
+)
+
+```
+
+# Split "provenance" table by mzML file
+
+```{r}
+
+provenance_split <-
+    split(
+        provenance,
+        provenance$mzml_path
+    )
+
+length(provenance_split)
+
+```
+
+# Read mzML
+
+```{r}
+
+read_mzml <- function(file){
+    Spectra(
+        file,
+        backend = MsBackendMzR()
+    )
+}
+
+```
+
+# Extract required scans
+
+```{r}
+
+extract_required_spectra <-
+function(sp, provenance_subset) {
+    scan_numbers <- provenance_subset$acquisitionNum
+    idx <- match(
+        scan_numbers,
+        acquisitionNum(sp)
+    )
+    if (anyNA(idx)) {
+        missing_scans <- scan_numbers[is.na(idx)]
+        mzml_file <- unique(provenance_subset$file)
+        stop(
+            "In file ", mzml_file,
+            " the following acquisition numbers were not found: ",
+            paste(missing_scans, collapse = ", ")
+        )
+    }
+    sp <- sp[idx]
+    sp
+}
+
+```
+
+# Read all mzML files
+
+```{r}
+
+spectra_list <- vector(
+    "list",
+    length(provenance_split)
+)
+
+names(spectra_list) <-
+    names(provenance_split)
+
+# Read spectra
+
+for(i in seq_along(provenance_split)){
+    message(
+        "Reading ",
+        basename(
+            names(provenance_split)[i]
+        )
+    )
+    prov <-
+        provenance_split[[i]]
+    sp <-
+        read_mzml(
+            unique(
+                prov$mzml_path
+            )
+        )
+    sp <-
+        extract_required_spectra(
+            sp,
+            prov
+        )
+    spectra_list[[i]] <- sp
+}
+
+```
+
+```{r}
+
+# Check that all mzML files have been read
+
+length(spectra_list)
+sapply(
+    spectra_list,
+    length
+)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(i, prov, sp)
+
+```
+
+# Combine all spectra
+
+```{r}
+
+# As detailed in the documentation of the Spectra class, a Spectra object is a container for mass spectrometry (MS) data that includes both the mass peaks data (or peaks data, generally m/z and intensity values) as well as spectra metadata (so called spectra variables). Spectra variables generally define one value per spectrum, while for peaks variables one value per mass peak is defined and hence multiple values per spectrum (depending on the number of mass peaks of a spectrum).
+
+# Data can be extracted from a Spectra object using dedicated accessor functions or also using the $ operator. Depending on the backend class used by the Spectra to represent the data, data can also be added or replaced (again, using dedicated functions or using ⁠$<-⁠).
+
+ring_trial_spectra <- concatenateSpectra(spectra_list)
+
+```
+
+```{r}
+
+# Checking
+
+ring_trial_spectra
+
+spectraVariables(ring_trial_spectra)
+length(ring_trial_spectra)
+peaksData(ring_trial_spectra)
+mz(ring_trial_spectra)
+intensity(ring_trial_spectra)
+
+example <- ring_trial_spectra[1]
+mz(example)[[1]]
+intensity(example)[[1]]
+
+methods("peaksData")
+showMethods("peaksData")
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(example)
+
+```
+
+# Rebuild the "provenance" table in the correct order and with identifiers
+
+```{r}
+
+# Rebuild the "provenance" table in the correct order ("provenance_split"), with the corresponding "compound_id" and "spectrum_id" (internal identifiers for CompDb)
+
+provenance <-
+    dplyr::bind_rows(provenance_split) |>
+    dplyr::mutate(
+        compound_id =
+            match(
+                inchikey,
+                unique(inchikey)
+            ),
+        compound_id =
+            as.character(compound_id),
+        spectrum_id =
+            seq_len(n())
+    )
+
+# Check whether "provenance" is correctly aligned with "ring_trial_spectra"
+
+all(
+    provenance$acquisitionNum ==
+        acquisitionNum(ring_trial_spectra)
+)
+
+# Check that there are no "NA" values in "compound_id"
+
+stopifnot(
+    !anyNA(provenance$compound_id)
+)
+
+# Check that there are no "NA" values in "spectrum_id"
+
+stopifnot(
+    !anyNA(provenance$spectrum_id)
+)
+
+# Check that there are no duplicated values in "spectrum_id"
+
+stopifnot(
+    !anyDuplicated(provenance$spectrum_id)
+)
+
+# Check that there are no InChIKey "NA" values (in "inchikey")
+
+stopifnot(
+    !anyNA(provenance$inchikey)
+)
+
+# Check that all spectra with exactly the same InChIKey are assigned the same "compound_id"
+
+compound_id_check <-
+    provenance |>
+    dplyr::distinct(
+        inchikey,
+        compound_id
+    )
+
+compound_id_check
+
+compound_id_check <-
+    provenance |>
+    dplyr::distinct(
+        compound_id,
+        inchikey
+    ) |>
+    dplyr::count(compound_id) |>
+    dplyr::filter(n > 1)
+
+stopifnot(nrow(compound_id_check) == 0)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(compound_id_check)
+
+```
+
+# Build the "compound_annotations" table (one of the tables that `createCompDb()` expects)
+
+```{r}
+
+# Create the "compound_annotations" table (Compound-level) in the correct order ("provenance_split") and with the corresponding "compound_id" (internal identifier for CompDb), containing a single row per compound
+
+compound_annotations <-
+    provenance |>
+    dplyr::select(
+        compound_id,
+        name,
+        inchikey,
+        inchikey_2d,
+        formula,
+        ChEBI,
+        KEGG,
+        HMDB,
+        LipidMaps,
+        SMILES,
+        inchi,
+        exactmass,
+        compound_class,
+        synonyms
+    ) |>
+    dplyr::distinct(compound_id, .keep_all = TRUE)
+
+head(compound_annotations)
+
+```
+
+# Build the "msms_spectra" table (one of the tables that `createCompDb()` expects)
+
+```{r}
+
+# Create the "msms_spectra" table (Spectrum-level, Acquisition/run-level, Ring Trial provenance and External repository), adding basic columns of spectra metadata and mass peaks data (or peaks data, generally m/z and intensity values), as well as the "compound_id" and the "spectrum_id" (internal identifiers for CompDb), containing several rows per compound, each of which corresponds to a different MS/MS spectrum
+
+msms_spectra <-
+    data.frame(
+        compound_id =
+            provenance$compound_id,
+        spectrum_id =
+            provenance$spectrum_id,
+        lab =
+            provenance$lab,
+        file_mixture =
+            provenance$file_mixture,
+        true_mixture =
+            provenance$true_mixture,
+        mislabeled =
+            provenance$mislabeled,
+        adduct =
+            provenance$adduct,
+        method =
+            provenance$method,
+        pass =
+            provenance$pass,
+        feature_id =
+            provenance$feature_id,
+        file =
+            provenance$file,
+        precursor_mz_raw =
+            provenance$precursor_mz_raw,
+        precursor_mz_med =
+            provenance$precursor_mz_med,
+        n_peaks =
+            provenance$n_peaks,
+        csi_score =
+            provenance$csi_score,
+        details =
+            provenance$details,
+        instrument_type =
+            provenance$instrument_type,
+        instrument =
+            provenance$instrument,
+        column =
+            provenance$column,
+        mobile_phase_A =
+            provenance$mobile_phase_A,
+        mobile_phase_B =
+            provenance$mobile_phase_B,        
+        H2O =
+            provenance$H2O,
+        ACN =
+            provenance$ACN,
+        formic_acid =
+            provenance$formic_acid,    
+        duration_min =
+            provenance$duration_min,
+        inj_vol_uL_pos =
+            provenance$inj_vol_uL_pos,
+        inj_vol_uL_neg =
+            provenance$inj_vol_uL_neg,        
+        MS_instrument =
+            provenance$MS_instrument,
+        source =
+            provenance$source,
+        mass_range =
+            provenance$mass_range,        
+        DDA_DIA =
+            provenance$DDA_DIA,
+        fragmentation =
+            provenance$fragmentation,
+        number_of_injections =
+            provenance$number_of_injections,        
+        total_scan_rate_MS1_MS2 =
+            provenance$total_scan_rate_MS1_MS2,
+        total_scan_rate_MS1_seg_pos =
+            provenance$total_scan_rate_MS1_seg_pos,
+        total_scan_rate_MS1_seg_neg =
+            provenance$total_scan_rate_MS1_seg_neg,
+        total_scan_rate_MS2_seg =
+            provenance$total_scan_rate_MS2_seg,        
+        inclusion_list =
+            provenance$inclusion_list,        
+        MTBLS_ID =
+            provenance$MTBLS_ID,
+        MTBLS_assay_name =
+            provenance$MTBLS_assay_name,
+        MTBLS_public_status =
+            provenance$MTBLS_public_status,
+        MTBLS_access_link =
+            provenance$MTBLS_access_link,
+        ms_level =
+            msLevel(ring_trial_spectra),
+        scanIndex =
+            scanIndex(ring_trial_spectra),
+        acquisitionNum =
+            acquisitionNum(ring_trial_spectra),
+        precScanNum =
+            precScanNum(ring_trial_spectra),
+        dataStorage =
+            dataStorage(ring_trial_spectra),
+        dataOrigin =
+            dataOrigin(ring_trial_spectra),
+        smoothed =
+            smoothed(ring_trial_spectra),
+        centroided =
+            centroided(ring_trial_spectra),
+        predicted =
+            provenance$predicted,
+        precursor_mz =
+            precursorMz(ring_trial_spectra),
+        collision_energy =
+            collisionEnergy(ring_trial_spectra),
+        rtime =
+            rtime(ring_trial_spectra),
+        polarity =
+            polarity(ring_trial_spectra),
+        precursorCharge =
+            precursorCharge(ring_trial_spectra),
+        precursorIntensity =
+            precursorIntensity(ring_trial_spectra),
+        isolationWindowUpperMz =
+            isolationWindowUpperMz(ring_trial_spectra),
+        isolationWindowLowerMz =
+            isolationWindowLowerMz(ring_trial_spectra),
+        isolationWindowTargetMz =
+            isolationWindowTargetMz(ring_trial_spectra)
+    )
+
+# Adding "mz"
+
+msms_spectra$mz <-
+    as.list(
+        mz(ring_trial_spectra)
+    )
+
+# Adding "intensity"
+
+msms_spectra$intensity <-
+    as.list(
+        intensity(ring_trial_spectra)
+    )
+
+# Check
+
+str(msms_spectra)
+
+```
+
+# Validate input tables ("compound_annotations" and "msms_spectra" tables)
+
+```{r}
+
+# Number of compounds
+
+cat("Number of compound entries:",
+    nrow(compound_annotations),
+    "\n")
+
+# Number of MS/MS spectra
+
+cat("Number of MS/MS spectra:",
+    nrow(msms_spectra),
+    "\n")
+
+# Mapping
+
+stopifnot(
+    nrow(msms_spectra) ==
+        length(ring_trial_spectra)
+)
+
+stopifnot(
+    provenance$compound_id ==
+        msms_spectra$compound_id
+)
+
+stopifnot(
+    provenance$spectrum_id ==
+        msms_spectra$spectrum_id
+)
+
+stopifnot(
+    msms_spectra$spectrum_id ==
+        seq_len(length(ring_trial_spectra))
+)
+
+# Peak consistency
+
+stopifnot(
+    length(msms_spectra$mz) ==
+        length(msms_spectra$intensity)
+)
+
+stopifnot(
+    all(
+        lengths(msms_spectra$mz) ==
+        lengths(msms_spectra$intensity)
+    )
+)
+
+# Empty spectra (the output should be 0)
+
+empty_spectra <-
+    which(
+        lengths(msms_spectra$mz) == 0
+    )
+
+length(empty_spectra)
+
+# Missing "precursor_mz"
+
+sum(
+    is.na(
+        msms_spectra$precursor_mz
+    )
+)
+
+# Missing "collision_energy"
+
+sum(
+    is.na(
+        msms_spectra$collision_energy
+    )
+)
+
+# Missing "polarity"
+
+sum(
+    is.na(
+        msms_spectra$polarity
+    )
+)
+
+# Aligned metadata (the output should be always TRUE)
+
+all.equal(
+    msms_spectra$precursor_mz,
+    precursorMz(ring_trial_spectra)
+)
+
+all.equal(
+    msms_spectra$collision_energy,
+    collisionEnergy(ring_trial_spectra)
+)
+
+all.equal(
+    msms_spectra$polarity,
+    polarity(ring_trial_spectra)
+)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(empty_spectra)
+
+```
+
+# Create metadata
+
+```{r}
+
+metadata <- make_metadata(
+    source = "HUMAN Ring Trial - MetaSci Library (Human Metabolites)",
+    source_version = "0.1.0",
+    source_date = format(Sys.Date()),
+    organism = "Hsapiens",
+    url = "https://github.com/philouail/HUMAN_Ring_Trial"
+)
+
+metadata
+
+```
+
+# Create CompDb output directory
+
+```{r}
+
+compdb_output_dir <-
+    file.path(
+        library_dir,
+        "CompDb"
+    )
+
+if(!dir.exists(compdb_output_dir))
+    dir.create(
+        compdb_output_dir,
+        recursive = TRUE
+    )
+
+compdb_file <-
+    file.path(
+        compdb_output_dir,
+        "RingTrial.sqlite"
+    )
+
+if(file.exists(compdb_file))
+    file.remove(compdb_file)
+
+```
+
+# Create the CompDb database
+
+```{r}
+
+compdb_file <-
+    createCompDb(
+        x = compound_annotations,
+        msms_spectra = msms_spectra,
+        metadata = metadata,
+        path = compdb_output_dir,
+        dbFile = "RingTrial.sqlite"
+    )
+
+cat("Database written to:\n")
+cat(compdb_file, "\n")
+
+```
+
+# Load the CompDb database
+
+```{r}
+
+ring_trial_db <- CompDb(compdb_file)
+
+ring_trial_db
+
+```
+
+# Validate the CompDb
+
+```{r}
+
+# Metadata
+
+metadata(ring_trial_db)
+
+# Available variables
+
+compoundVariables(ring_trial_db)
+
+# Available database tables
+
+CompoundDb::tables(ring_trial_db)
+
+CompoundDb::tables(ring_trial_db)$msms_spectrum
+
+CompoundDb::tables(ring_trial_db)$ms_compound
+
+# SQLite connection
+
+SQLite_connection <- CompoundDb::dbconn(ring_trial_db)
+
+# SQLite tables
+
+DBI::dbListTables(SQLite_connection)
+
+DBI::dbGetQuery(
+    SQLite_connection,
+    "PRAGMA table_info(msms_spectrum)"
+)
+
+DBI::dbGetQuery(
+    SQLite_connection,
+    "SELECT name FROM sqlite_master WHERE type = 'table';"
+)
+
+DBI::dbGetQuery(
+    SQLite_connection,
+    "SELECT COUNT(DISTINCT compound_id) AS n_compounds
+     FROM ms_compound"
+)
+
+DBI::dbGetQuery(
+    SQLite_connection,
+    "
+    SELECT
+        spectrum_id,
+        compound_id,
+        acquisitionNum,
+        precursor_mz,
+        collision_energy
+    FROM msms_spectrum
+    WHERE spectrum_id IN (1, 2, 3, 4, 100)
+    ORDER BY spectrum_id
+    "
+)
+
+# Compounds
+
+compounds(
+    ring_trial_db,
+    columns = c(
+        "compound_id",
+        "name",
+        "inchikey",
+        "formula",
+        "exactmass"
+    )
+)
+
+# Number of compounds
+
+nrow(
+    compounds(
+        ring_trial_db,
+        columns = "compound_id"
+    )
+)
+
+# Number of spectra
+
+compounds(ring_trial_db) |>
+    nrow()
+
+nrow(compound_annotations)
+
+# Does the database contain MS/MS spectra?
+
+hasMsMsSpectra(ring_trial_db) # should be TRUE
+
+# Load the spectra
+
+library(Spectra)
+
+ring_trial_library <-
+    Spectra(ring_trial_db)
+
+ring_trial_library
+
+spectraVariables(ring_trial_library) # available spectrum variables (to check what information has been stored in the CompDb)
+
+AnnotationFilter::supportedFilters(ring_trial_db)
+
+head(
+    spectraData(ring_trial_library)
+)
+
+spectraData(
+    ring_trial_library,
+    columns = c(
+        "spectrum_id",
+        "compound_id",
+        "acquisitionNum",
+        "precursorMz",
+        "collisionEnergy",
+        "precursorCharge",
+        "polarity"
+    )
+)
+
+classyfire_classes <- spectraData(
+    ring_trial_library,
+    columns = "compound_class"
+)
+classyfire_classes$compound_class[1]
+classyfire_classes_levels <- strsplit(classyfire_classes$compound_class[1], "\t")[[1]]
+length(classyfire_classes_levels)
+classyfire_classes_levels
+data.frame(
+    level = seq_along(classyfire_classes_levels),
+    compound_class = classyfire_classes_levels
+)
+
+Spectra::coreSpectraVariables()
+
+getMethod(
+    "backendInitialize",
+    "MsBackendCompDb"
+)
+
+methods("peaksData")
+showMethods("peaksData")
+
+# Numbers of spectra (should be the same)
+
+stopifnot(
+    length(ring_trial_library) ==
+    length(ring_trial_spectra)
+)
+
+length(ring_trial_library)
+
+length(ring_trial_spectra)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(classyfire_classes, classyfire_classes_levels)
+
+```
+
+# Validate spectral integrity
+
+## Basic checks
+
+```{r}
+
+# Obtain "compound_id" identifiers from original data and retrieved data
+
+original_compounds_ids <-
+    unique(
+        as.character(
+            msms_spectra$compound_id
+        )
+    )
+
+retrieved_compounds_ids <-
+    unique(
+        as.character(
+            spectraData(
+                ring_trial_library,
+                columns = "compound_id"
+            )$compound_id
+        )
+    )
+
+# Validate "compound_id" identifiers
+
+stopifnot(
+    length(original_compounds_ids) == length(retrieved_compounds_ids)
+)
+
+cat(
+    "Number of original compounds:",
+    length(original_compounds_ids),
+    "\n"
+)
+
+cat(
+    "Number of retrieved compounds:",
+    length(retrieved_compounds_ids),
+    "\n"
+)
+
+# Check that the same "compound_id" identifiers are present
+
+stopifnot(
+    setequal(
+        original_compounds_ids,
+        retrieved_compounds_ids
+    )
+)
+
+cat(
+    "The same compound_id identifiers are present in both objects.\n"
+)
+
+missing_compounds_ids <-
+    setdiff(
+        original_compounds_ids,
+        retrieved_compounds_ids
+    )
+
+missing_compounds_ids
+
+# Obtain "spectrum_id" identifiers from original data and retrieved data
+
+original_spectra_ids <-
+    as.character(
+        msms_spectra$spectrum_id
+    )
+
+retrieved_spectra_ids <-
+    as.character(
+        spectraData(
+            ring_trial_library,
+            columns = "spectrum_id"
+        )$spectrum_id
+    )
+
+# Validate "spectrum_id" identifiers
+
+stopifnot(
+    length(original_spectra_ids) == length(retrieved_spectra_ids)
+)
+
+cat(
+    "Number of original spectra:",
+    length(original_spectra_ids),
+    "\n"
+)
+
+cat(
+    "Number of retrieved spectra:",
+    length(retrieved_spectra_ids),
+    "\n"
+)
+
+cat(
+    "Number of unique original spectrum_id identifiers:",
+    length(unique(original_spectra_ids)),
+    "\n"
+)
+
+cat(
+    "Number of unique retrieved spectrum_id identifiers:",
+    length(unique(retrieved_spectra_ids)),
+    "\n"
+)
+
+# Check that "spectrum_id" identifiers are unique in both objects
+
+stopifnot(
+    !anyDuplicated(original_spectra_ids)
+)
+
+stopifnot(
+    !anyDuplicated(retrieved_spectra_ids)
+)
+
+# Check that the same "spectrum_id" identifiers are present
+
+stopifnot(
+    setequal(
+        original_spectra_ids,
+        retrieved_spectra_ids
+    )
+)
+
+cat(
+    "The same spectrum_id identifiers are present in both objects.\n"
+)
+
+missing_spectra_ids <-
+    setdiff(
+        original_spectra_ids,
+        retrieved_spectra_ids
+    )
+
+missing_spectra_ids
+
+```
+
+## Validate one specific spectrum
+
+```{r}
+
+# Build "spectrum_id" tables
+
+original_index <-
+    setNames(
+        seq_along(original_spectra_ids),
+        original_spectra_ids
+    )
+
+retrieved_index <-
+    setNames(
+        seq_along(retrieved_spectra_ids),
+        retrieved_spectra_ids
+    )
+
+# Test specific "spectrum_id"
+
+sid <- "100"
+
+original_idx <-
+    original_index[[sid]]
+
+retrieved_idx <-
+    retrieved_index[[sid]]
+
+cat(
+    "Testing spectrum_id:",
+    sid,
+    "\n"
+)
+
+cat(
+    "Original position:",
+    original_idx,
+    "\n"
+)
+
+cat(
+    "Retrieved position:",
+    retrieved_idx,
+    "\n"
+)
+
+cat(
+    "Original acquisitionNum:",
+    acquisitionNum(ring_trial_spectra)[original_idx],
+    "\n"
+)
+
+cat(
+    "Retrieved acquisitionNum:",
+    acquisitionNum(ring_trial_library)[retrieved_idx],
+    "\n"
+)
+
+cat(
+    "Original compound_id:",
+    msms_spectra$compound_id[original_idx],
+    "\n"
+)
+
+cat(
+    "Retrieved compound_id:",
+    spectraData(
+        ring_trial_library,
+        columns = "compound_id"
+    )$compound_id[retrieved_idx],
+    "\n"
+)
+
+# Extract the same spectrum from both objects
+
+original <-
+    ring_trial_spectra[original_idx]
+
+retrieved <-
+    ring_trial_library[retrieved_idx]
+
+# Compare "mz"
+
+mz_identical <-
+    isTRUE(
+        all.equal(
+            mz(original)[[1]],
+            mz(retrieved)[[1]]
+        )
+    )
+
+cat(
+    "m/z identical:",
+    mz_identical,
+    "\n"
+)
+
+# Compare "intensity"
+
+intensity_identical <-
+    isTRUE(
+        all.equal(
+            intensity(original)[[1]],
+            intensity(retrieved)[[1]]
+        )
+    )
+
+cat(
+    "Intensity identical:",
+    intensity_identical,
+    "\n"
+)
+
+# Compare "precursorMz"
+
+precursor_identical <-
+    isTRUE(
+        all.equal(
+            precursorMz(original),
+            precursorMz(retrieved)
+        )
+    )
+
+cat(
+    "Precursor m/z identical:",
+    precursor_identical,
+    "\n"
+)
+
+# Compare "collisionEnergy"
+
+collision_energy_identical <-
+    isTRUE(
+        all.equal(
+            collisionEnergy(original),
+            collisionEnergy(retrieved)
+        )
+    )
+
+cat(
+    "Collision energy identical:",
+    collision_energy_identical,
+    "\n"
+)
+
+# Compare number of peaks
+
+number_peaks_identical <-
+    isTRUE(
+        all.equal(
+            length(mz(original)[[1]]),
+            length(mz(retrieved)[[1]])
+        )
+    )
+
+cat(
+    "Number of peaks identical:",
+    number_peaks_identical,
+    "\n"
+)
+
+```
+
+## Validate a random set of 20 spectra
+
+```{r}
+
+# Random test of 20 spectra
+
+set.seed(123)
+
+test_ids <-
+    sample(
+        original_spectra_ids,
+        20
+    )
+
+for (sid in test_ids) {
+
+    original_idx <-
+        original_index[[sid]]
+
+    retrieved_idx <-
+        retrieved_index[[sid]]
+    
+    original <- ring_trial_spectra[original_idx]
+
+    retrieved <- ring_trial_library[retrieved_idx]
+    
+    stopifnot(
+        isTRUE(
+            all.equal(
+                mz(original)[[1]],
+                mz(retrieved)[[1]]
+            )
+        )
+    )
+
+    stopifnot(
+        isTRUE(
+            all.equal(
+                intensity(original)[[1]],
+                intensity(retrieved)[[1]]
+            )
+        )
+    )
+
+    stopifnot(
+        isTRUE(
+            all.equal(
+                precursorMz(original),
+                precursorMz(retrieved)
+            )
+        )
+    )
+
+    stopifnot(
+        isTRUE(
+            all.equal(
+                collisionEnergy(original),
+                collisionEnergy(retrieved)
+            )
+        )
+    )
+}
+
+cat(
+    "Random spectral integrity test passed for 20 spectra.\n"
+)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(original_compounds_ids, retrieved_compounds_ids, missing_compounds_ids, original_spectra_ids, retrieved_spectra_ids, missing_spectra_ids, original_index, retrieved_index, mz_identical, intensity_identical, precursor_identical, collision_energy_identical, number_peaks_identical, test_ids, sid, original_idx, retrieved_idx, original, retrieved)
+
+```
+
+# Example queries
+
+```{r}
+
+# Search for a compound
+
+Spectra(
+    ring_trial_db,
+    filter =
+        ~ name == "5-hydroxy-L-tryptophan"
+)
+
+```
+
+```{r}
+
+src <- CompoundDb::src_compdb(ring_trial_db)
+
+src
+
+ms_compound_tbl <-
+    dplyr::tbl(
+        src,
+        "ms_compound"
+    )
+
+ms_compound_tbl |>
+    dplyr::summarise(
+        n_rows = dplyr::n(),
+        n_compounds = dplyr::n_distinct(compound_id)
+    ) |>
+    dplyr::collect()
+
+msms_spectrum_tbl <-
+    dplyr::tbl(
+        src,
+        "msms_spectrum"
+    )
+
+msms_spectrum_tbl |>
+    dplyr::summarise(
+        n_rows = dplyr::n(),
+        n_spectra = dplyr::n_distinct(spectrum_id),
+        n_compounds = dplyr::n_distinct(compound_id)
+    ) |>
+    dplyr::collect()
+
+msms_spectrum_tbl |>
+    dplyr::distinct(
+        lab,
+        adduct,
+        polarity
+    ) |>
+    dplyr::arrange(lab, polarity, adduct) |>
+    dplyr::collect()
+
+# Available "lab"
+
+msms_spectrum_tbl |>
+    dplyr::count(lab) |>
+    dplyr::arrange(lab) |>
+    dplyr::collect()
+
+msms_spectrum_tbl |>
+    dplyr::filter(
+        lab == "cembio"
+    ) |>
+    dplyr::select(
+        spectrum_id,
+        compound_id,
+        lab,
+        adduct,
+        polarity,
+        collision_energy,
+        precursor_mz
+    ) |>
+    dplyr::collect()
+
+# Available "adduct"
+
+msms_spectrum_tbl |>
+    dplyr::count(adduct) |>
+    dplyr::arrange(adduct) |>
+    dplyr::collect()
+
+msms_spectrum_tbl |>
+    dplyr::filter(
+        adduct == "[M - H]-"
+    ) |>
+    dplyr::select(
+        spectrum_id,
+        compound_id,
+        lab,
+        adduct,
+        polarity,
+        collision_energy,
+        precursor_mz
+    ) |>
+    dplyr::collect()
+
+msms_spectrum_tbl |>
+    dplyr::filter(
+        adduct == "[M + H]+"
+    ) |>
+    dplyr::select(
+        spectrum_id,
+        compound_id,
+        lab,
+        adduct,
+        polarity,
+        collision_energy,
+        precursor_mz
+    ) |>
+    dplyr::collect()
+
+# Available "polarity"
+
+msms_spectrum_tbl |>
+    dplyr::count(polarity) |>
+    dplyr::arrange(polarity) |>
+    dplyr::collect()
+
+msms_spectrum_tbl |>
+    dplyr::filter(
+        polarity == 1
+    ) |>
+    dplyr::collect()
+
+msms_spectrum_tbl |>
+    dplyr::filter(
+        polarity == 0
+    ) |>
+    dplyr::collect()
+
+# Available "collision_energy"
+
+msms_spectrum_tbl |>
+    dplyr::count(collision_energy) |>
+    dplyr::arrange(collision_energy) |>
+    dplyr::collect()
+
+# Available "precursorCharge"
+
+msms_spectrum_tbl |>
+    dplyr::count(precursorCharge) |>
+    dplyr::arrange(precursorCharge) |>
+    dplyr::collect()
+
+# Example query with combined tables: spectra acquired from cembio "lab" in positive-mode "polarity" at "collision_energy" 40 (+ optional "adduct", + optional "name")
+
+cembio_positive_ce40 <-
+    msms_spectrum_tbl |>
+    dplyr::filter(
+        lab == "cembio",
+        polarity == 1,
+        collision_energy == "40"
+    ) |>
+    dplyr::select(
+        spectrum_id,
+        compound_id,
+        lab,
+        adduct,
+        polarity,
+        collision_energy,
+        precursor_mz,
+        precursorCharge
+    ) |>
+    dplyr::collect()
+
+cembio_positive_ce40
+
+cembio_positive_ce40_mh <-
+    msms_spectrum_tbl |>
+    dplyr::filter(
+        lab == "cembio",
+        polarity == 1,
+        collision_energy == "40",
+        adduct == "[M + H]+"
+    ) |>
+    dplyr::select(
+        spectrum_id,
+        compound_id,
+        lab,
+        adduct,
+        polarity,
+        collision_energy,
+        precursor_mz,
+        precursorCharge
+    ) |>
+    dplyr::collect()
+
+cembio_positive_ce40_mh
+
+cembio_positive_ce40_name <-
+    msms_spectrum_tbl |>
+    dplyr::filter(
+        lab == "cembio",
+        polarity == 1,
+        collision_energy == "40"
+    ) |>
+    dplyr::inner_join(
+        ms_compound_tbl |>
+            dplyr::select(
+                compound_id,
+                name,
+                inchikey,
+                formula,
+                exactmass
+            ),
+        by = "compound_id"
+    ) |>
+    dplyr::select(
+        spectrum_id,
+        compound_id,
+        name,
+        inchikey,
+        formula,
+        exactmass,
+        lab,
+        adduct,
+        polarity,
+        collision_energy,
+        precursor_mz
+    ) |>
+    dplyr::collect()
+
+cembio_positive_ce40_name
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(src, ms_compound_tbl, msms_spectrum_tbl, cembio_positive_ce40, cembio_positive_ce40_mh, cembio_positive_ce40_name)
+
+```
+
+# Plot an MS/MS spectrum
+
+```{r}
+
+example <-
+    Spectra(
+        ring_trial_db,
+        filter =
+            ~ name == "5-hydroxy-L-tryptophan"
+    )[1]
+
+plotSpectra(
+    example
+)
+
+```
+
+# Pairwise comparison
+
+```{r}
+
+# As the entire library is stored as a Spectra object, we can use the functions from the Spectra package directly
+
+comparison <-
+    compareSpectra(
+        example,
+        ring_trial_library,
+        ppm = 20
+    )
+
+comparison
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(example, comparison)
+
+```
+
+# Export to MassBank
+
+## Required packages: load the MsBackendMassbank package and the splashR package
+
+```{r}
+
+library(MsBackendMassbank)
+
+library(splashR)
+
+```
+
+## Prepare an independent MassBank export object (keep the original "ring_trial_library" unchanged)
+
+```{r}
+
+massbank_library <- ring_trial_library
+
+stopifnot(
+    length(massbank_library) > 0L
+)
+
+```
+
+## MassBank "accession" (provisional)
+
+```{r}
+
+# IMPORTANT: in the future, replace "HUMAN" with the official "massbank_contributor_id"
+
+massbank_contributor_id <- "HUMAN"
+
+stopifnot(
+    grepl(
+        "^[A-Za-z0-9_]{1,32}$",
+        massbank_contributor_id
+    )
+)
+
+massbank_library$accession <- sprintf(
+    "MSBNK-%s-%05d",
+    massbank_contributor_id,
+    seq_along(massbank_library)
+)
+
+# Validate "accession"
+
+stopifnot(
+    !anyDuplicated(massbank_library$accession)
+)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(massbank_contributor_id)
+
+```
+
+## MassBank "title"
+
+```{r}
+
+massbank_library$title <- paste(
+    massbank_library$name,
+    "LC-ESI-QTOF",
+    "MS2",
+    paste0("CE ", massbank_library$collisionEnergy, " eV"),
+    massbank_library$adduct,
+    sep = "; "
+)
+
+# Replace missing values in "title" components rather than writing "NA"
+
+massbank_title_components <- list(
+    massbank_library$name,
+    rep("LC-ESI-QTOF", length(massbank_library)),
+    rep("MS2", length(massbank_library)),
+    ifelse(
+        is.na(massbank_library$collisionEnergy),
+        NA_character_,
+        paste0(
+            "CE ",
+            massbank_library$collisionEnergy,
+            " eV"
+        )
+    ),
+    massbank_library$adduct
+)
+
+massbank_library$title <- vapply(
+    seq_along(massbank_library),
+    function(i) {
+        parts <- vapply(
+            massbank_title_components,
+            function(x) as.character(x[i]),
+            character(1)
+        )
+
+        paste(
+            parts[!is.na(parts) & nzchar(parts)],
+            collapse = "; "
+        )
+    },
+    character(1)
+)
+
+stopifnot(
+    all(
+        !is.na(massbank_library$title),
+        massbank_library$title != ""
+    )
+)
+
+head(
+    massbank_library$title
+)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(massbank_title_components)
+
+```
+
+## MassBank "date"
+
+```{r}
+
+massbank_library$date <- format(
+    Sys.Date(),
+    "%Y.%m.%d"
+)
+
+```
+
+## MassBank "authors"
+
+```{r}
+
+massbank_library$authors <- "Andres Martinez Bilesio [com], Philippine Louail [com]"
+
+```
+
+## MassBank "license"
+
+```{r}
+
+massbank_library$license <- "CC BY"
+
+# Validate "license"
+
+stopifnot(
+    all(
+        !is.na(massbank_library$license),
+        massbank_library$license != ""
+    )
+)
+
+```
+
+## MassBank "massbank_instrument"
+
+```{r}
+
+massbank_library$massbank_instrument <- paste(
+    massbank_library$instrument,
+    massbank_library$MS_instrument,
+    sep = "; "
+)
+
+massbank_library$massbank_instrument <- gsub(
+    "; NA$",
+    "",
+    massbank_library$massbank_instrument
+)
+
+massbank_library$massbank_instrument <- gsub(
+    "^NA; ",
+    "",
+    massbank_library$massbank_instrument
+)
+
+massbank_library$massbank_instrument[
+    is.na(massbank_library$instrument) &
+        is.na(massbank_library$MS_instrument)
+] <- NA_character_
+
+sum(
+    is.na(massbank_library$massbank_instrument)
+)
+
+sum(
+    grepl(
+        "\\bNA\\b",
+        massbank_library$massbank_instrument
+    ),
+    na.rm = TRUE
+)
+
+```
+
+## MassBank "instrument_type"
+
+```{r}
+
+# Validate "instrument_type"
+
+stopifnot(
+    all(
+        unique(
+            massbank_library$instrument_type
+        ) == "LC-ESI-QTOF"
+    )
+)
+
+```
+
+## MassBank "ms_ms_type"
+
+```{r}
+
+massbank_library$ms_ms_type <- "MS2"
+
+# Validate "ms_ms_type"
+
+stopifnot(
+    all(
+        unique(
+            massbank_library$ms_ms_type
+        ) == "MS2"
+    )
+)
+
+```
+
+## MassBank "massbank_polarity" (ion mode)
+
+```{r}
+
+# Create a separate "massbank_polarity" variable as character for the MassBank export, while keeping the original Spectra "polarity" variable as integer
+
+massbank_library$massbank_polarity <- ifelse(
+    massbank_library$polarity == 1L,
+    "POSITIVE",
+    ifelse(
+        massbank_library$polarity == 0L,
+        "NEGATIVE",
+        NA_character_
+    )
+)
+
+# Validate "massbank_polarity"
+
+stopifnot(
+    all(
+        unique(
+            massbank_library$massbank_polarity
+        ) %in%
+            c("POSITIVE", "NEGATIVE")
+    )
+)
+
+table(
+    massbank_library$massbank_polarity,
+    useNA = "ifany"
+)
+
+```
+
+## MassBank "ms_ionization"
+
+```{r}
+
+massbank_library$ms_ionization <-
+    massbank_library$source
+
+# Validate "ms_ionization"
+
+stopifnot(
+    all(
+        unique(
+            massbank_library$ms_ionization
+        ) == "ESI"
+    )
+)
+
+```
+
+## MassBank "pknum" (peak count)
+
+```{r}
+
+massbank_library$pknum <-
+    massbank_library$n_peaks
+
+```
+
+## MassBank "splash"
+
+```{r}
+
+# Extract peak lists
+
+mz_list <- mz(massbank_library)
+intensity_list <- intensity(massbank_library)
+
+# Calculate all "splash" values
+
+system.time({
+    massbank_splash <- vapply(
+        seq_along(mz_list),
+        function(i) {
+            peaks <- cbind(
+                mz = mz_list[[i]],
+                intensity = intensity_list[[i]]
+            )
+
+            splashR::getSplash(peaks)
+        },
+        character(1)
+    )
+})
+
+print(massbank_splash)
+
+# Assign "splash" values to "massbank_library"
+
+massbank_library$splash <- massbank_splash
+
+# Validate "splash"
+
+sum(is.na(massbank_splash)) # number of missing "splash" values
+sum(!is.na(massbank_splash) & !nzchar(massbank_splash)) # number of empty strings
+
+stopifnot(
+    length(massbank_splash) == length(massbank_library),
+    !anyNA(massbank_splash),
+    all(nzchar(massbank_splash))
+) # validate length, absence of "NA" and empty strings
+
+# Duplicated "splash" values can be legitimate when the same fragmentation spectrum is represented more than once; report duplicates for review rather than automatically deleting records
+
+sum(duplicated(massbank_splash))
+
+massbank_duplicate_splash <- unique(
+    massbank_splash[
+        duplicated(massbank_splash)
+    ]
+)
+
+length(massbank_duplicate_splash)
+print(massbank_duplicate_splash)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(mz_list, intensity_list, massbank_splash, massbank_duplicate_splash)
+
+```
+
+## MassBank "massbank_compound_class"
+
+```{r}
+
+# Normalize the hierarchy of "compound_class"
+
+normalize_compound_class <- function(x) {
+    vapply(x, function(class_string) {
+
+        if (is.na(class_string) || !nzchar(trimws(class_string))) {
+            return(NA_character_)
+        }
+
+        # Separate by tabs
+      
+        classes <- strsplit(
+            class_string,
+            split = "\t",
+            fixed = TRUE
+        )[[1]]
+
+        # Remove spaces and empty elements
+        
+        classes <- trimws(classes)
+        classes <- classes[nzchar(classes)]
+
+        # Remove duplicates whilst preserving the order
+        
+        classes <- classes[!duplicated(classes)]
+
+        # Semicolon-separated list format
+        
+        paste(classes, collapse = "; ")
+    }, character(1))
+}
+
+massbank_library$massbank_compound_class <-
+    normalize_compound_class(massbank_library$compound_class)
+
+# Check the results
+
+head(massbank_library$massbank_compound_class, 5)
+
+# Check for records without classes
+
+sum(is.na(massbank_library$massbank_compound_class))
+
+# Validate "massbank_compound_class"
+
+stopifnot(
+    all(
+        !is.na(massbank_library$massbank_compound_class),
+        massbank_library$massbank_compound_class != ""
+    )
+)
+
+```
+
+## MassBank identifiers
+
+```{r}
+
+massbank_library$link_chebi <-
+    massbank_library$ChEBI
+
+massbank_library$link_kegg <-
+    massbank_library$KEGG
+
+massbank_library$link_hmdb <-
+    massbank_library$HMDB
+
+massbank_library$link_lipidmaps <-
+    massbank_library$LipidMaps
+
+```
+
+## MassBank "chrom_column" and "chrom_solvent" (chromatography)
+
+```{r}
+
+# Column
+
+massbank_library$chrom_column <-
+    massbank_library$column
+
+# Mobile phase (keep the two mobile phases distinct in the source data; their combined representation is useful for documenting the experimental method, but should be reviewed before submission as AC$CHROMATOGRAPHY: SOLVENT)
+
+massbank_library$chrom_solvent <- paste(
+    "A:",
+    massbank_library$mobile_phase_A,
+    "; B:",
+    massbank_library$mobile_phase_B
+)
+
+```
+
+## MassBank "ms_frag_mode"
+
+```{r}
+
+massbank_library$ms_frag_mode <-
+    massbank_library$fragmentation
+
+```
+
+## MassBank "ms_mass_range"
+
+```{r}
+
+massbank_library$ms_mass_range <-
+    massbank_library$mass_range
+
+```
+
+## MassBank "ms_scan_setting"
+
+```{r}
+
+scan_setting_vars <- c(
+    "total_scan_rate_MS1_MS2",
+    "total_scan_rate_MS1_seg_pos",
+    "total_scan_rate_MS1_seg_neg",
+    "total_scan_rate_MS2_seg"
+)
+
+# Extract the necessary columns
+scan_data <- lapply(
+    scan_setting_vars,
+    function(v) as.character(massbank_library[[v]])
+)
+
+names(scan_data) <- scan_setting_vars
+
+# Build values by spectrum
+massbank_library$ms_scan_setting <- vapply(
+    seq_along(massbank_library),
+    function(i) {
+        values <- vapply(
+            scan_data,
+            function(x) x[i],
+            character(1)
+        )
+
+        keep <- !is.na(values) & nzchar(values)
+
+        if (!any(keep)) {
+            return(NA_character_)
+        }
+
+        paste(
+            paste0(names(scan_data)[keep], ": ", values[keep]),
+            collapse = "; "
+        )
+    },
+    character(1)
+)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(scan_setting_vars, scan_data)
+
+```
+
+## MassBank mapping
+
+```{r}
+
+massbank_mapping <- c(
+
+    # ---------------------------------------------------------
+    # Record information
+    # ---------------------------------------------------------
+
+    accession = "ACCESSION:",
+
+    title = "RECORD_TITLE:",
+
+    date = "DATE:",
+
+    authors = "AUTHORS:",
+
+    license = "LICENSE:",
+
+
+    # ---------------------------------------------------------
+    # Chemical compound information
+    # ---------------------------------------------------------
+
+    name = "CH$NAME:",
+
+    massbank_compound_class = "CH$COMPOUND_CLASS:",
+
+    formula = "CH$FORMULA:",
+
+    exactmass = "CH$EXACT_MASS:",
+
+    SMILES = "CH$SMILES:",
+
+    inchi = "CH$IUPAC:",
+
+    inchikey = "CH$LINK: INCHIKEY",
+    
+    link_chebi = "CH$LINK: CHEBI",
+    
+    link_kegg = "CH$LINK: KEGG",
+
+    link_hmdb = "CH$LINK: HMDB",
+
+    link_lipidmaps = "CH$LINK: LIPIDMAPS",
+
+
+    # ---------------------------------------------------------
+    # Instrument / Mass Spectrometry information
+    # ---------------------------------------------------------
+
+    massbank_instrument = "AC$INSTRUMENT:",
+
+    instrument_type = "AC$INSTRUMENT_TYPE:",
+
+    ms_ms_type = "AC$MASS_SPECTROMETRY: MS_TYPE",
+
+    massbank_polarity = "AC$MASS_SPECTROMETRY: ION_MODE",
+
+    ms_ionization = "AC$MASS_SPECTROMETRY: IONIZATION",
+
+    collisionEnergy = "AC$MASS_SPECTROMETRY: COLLISION_ENERGY",
+    
+    ms_frag_mode = "AC$MASS_SPECTROMETRY: FRAGMENTATION_MODE",
+    
+    ms_mass_range = "AC$MASS_SPECTROMETRY: MASS_RANGE_MZ",
+
+    ms_scan_setting = "AC$MASS_SPECTROMETRY: SCANNING_SETTING",
+
+
+    # ---------------------------------------------------------
+    # Chromatography
+    # ---------------------------------------------------------
+
+    rtime = "AC$CHROMATOGRAPHY: RETENTION_TIME",
+    
+    chrom_column = "AC$CHROMATOGRAPHY: COLUMN_NAME",
+
+    chrom_solvent = "AC$CHROMATOGRAPHY: SOLVENT",
+
+
+    # ---------------------------------------------------------
+    # Precursor (focused ion)
+    # ---------------------------------------------------------
+
+    adduct = "MS$FOCUSED_ION: PRECURSOR_TYPE",
+
+    precursorMz = "MS$FOCUSED_ION: PRECURSOR_M/Z",
+
+    precursorIntensity = "MS$FOCUSED_ION: PRECURSOR_INT",
+
+
+    # ---------------------------------------------------------
+    # Peak information
+    # ---------------------------------------------------------
+
+    splash = "PK$SPLASH:",
+
+    pknum = "PK$NUM_PEAK:"
+)
+
+# Verify that all mapped variables exist
+
+missing_mapping_variables <- setdiff(
+    names(massbank_mapping),
+    spectraVariables(massbank_library)
+)
+
+if (length(missing_mapping_variables)) {
+    stop(
+        "Mapping variables missing from massbank_library: ",
+        paste(missing_mapping_variables, collapse = ", ")
+    )
+}
+
+# Compare the mapping with the backend-supported mappings
+
+massbank_supported_mapping <-
+    spectraVariableMapping(MsBackendMassbank())
+
+print(massbank_supported_mapping)
+print(massbank_mapping)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(missing_mapping_variables, massbank_supported_mapping)
+
+```
+
+## Validate the MassBank metadata
+
+```{r}
+
+massbank_qc <-
+    data.frame(
+        variable = c(
+            "accession",
+            "title",
+            "date",
+            "authors",
+            "license",
+            "name",
+            "massbank_compound_class",
+            "formula",
+            "exactmass",
+            "SMILES",
+            "inchi",
+            "inchikey",
+            "link_chebi",
+            "link_kegg",
+            "link_hmdb",
+            "link_lipidmaps",
+            "massbank_instrument",
+            "instrument_type",
+            "ms_ms_type",
+            "massbank_polarity",
+            "ms_ionization",
+            "collisionEnergy",
+            "ms_frag_mode",
+            "ms_mass_range",
+            "ms_scan_setting",
+            "rtime",
+            "chrom_column",
+            "chrom_solvent",
+            "adduct",
+            "precursorMz",
+            "precursorIntensity",
+            "splash",
+            "pknum"
+        ),
+        missing = c(
+            sum(is.na(massbank_library$accession)),
+            sum(is.na(massbank_library$title)),
+            sum(is.na(massbank_library$date)),
+            sum(is.na(massbank_library$authors)),
+            sum(is.na(massbank_library$license)),
+            sum(is.na(massbank_library$name)),
+            sum(is.na(massbank_library$massbank_compound_class)),
+            sum(is.na(massbank_library$formula)),
+            sum(is.na(massbank_library$exactmass)),
+            sum(is.na(massbank_library$SMILES)),
+            sum(is.na(massbank_library$inchi)),
+            sum(is.na(massbank_library$inchikey)),
+            sum(is.na(massbank_library$link_chebi)),
+            sum(is.na(massbank_library$link_kegg)),
+            sum(is.na(massbank_library$link_hmdb)),
+            sum(is.na(massbank_library$link_lipidmaps)),
+            sum(is.na(massbank_library$massbank_instrument)),
+            sum(is.na(massbank_library$instrument_type)),
+            sum(is.na(massbank_library$ms_ms_type)),
+            sum(is.na(massbank_library$massbank_polarity)),
+            sum(is.na(massbank_library$ms_ionization)),
+            sum(is.na(massbank_library$collisionEnergy)),
+            sum(is.na(massbank_library$ms_frag_mode)),
+            sum(is.na(massbank_library$ms_mass_range)),
+            sum(is.na(massbank_library$ms_scan_setting)),
+            sum(is.na(massbank_library$rtime)),
+            sum(is.na(massbank_library$chrom_column)),
+            sum(is.na(massbank_library$chrom_solvent)),
+            sum(is.na(massbank_library$adduct)),
+            sum(is.na(massbank_library$precursorMz)),
+            sum(is.na(massbank_library$precursorIntensity)),
+            sum(is.na(massbank_library$splash)),
+            sum(is.na(massbank_library$pknum))
+        )
+    )
+
+massbank_qc
+
+```
+
+```{r}
+
+# Metadata QC
+
+massbank_required <- c(
+    "accession",
+    "title",
+    "date",
+    "authors",
+    "license",
+    "name",
+    "massbank_compound_class",
+    "formula",
+    "exactmass",
+    "SMILES",
+    "inchi",
+    "massbank_instrument",
+    "instrument_type",
+    "ms_ms_type",
+    "massbank_polarity",
+    "splash",
+    "pknum"
+)
+
+massbank_qc <- data.frame(
+    variable = massbank_required,
+    missing = vapply(
+        massbank_required,
+        function(v) {
+            x <- massbank_library[[v]]
+            sum(is.na(x) | !nzchar(as.character(x)))
+        },
+        integer(1)
+    )
+)
+
+print(massbank_qc)
+
+if (any(massbank_qc$missing > 0L)) {
+    stop(
+        "MassBank export blocked: mandatory metadata are missing."
+    )
+}
+
+# Report optional metadata completeness
+
+massbank_optional <- c(
+    "inchikey",
+    "link_chebi",
+    "link_kegg",
+    "link_hmdb",
+    "link_lipidmaps",
+    "collisionEnergy",
+    "rtime",
+    "adduct",
+    "precursorMz",
+    "precursorIntensity",
+    "chrom_column",
+    "chrom_solvent",
+    "ms_mass_range",
+    "ms_scan_setting"
+)
+
+massbank_optional_qc <- data.frame(
+    variable = massbank_optional,
+    missing = vapply(
+        massbank_optional,
+        function(v) sum(is.na(massbank_library[[v]])),
+        integer(1)
+    )
+)
+
+print(massbank_optional_qc)
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(massbank_qc, massbank_required, massbank_optional, massbank_optional_qc)
+
+```
+
+## Test export with one spectrum
+
+```{r}
+
+massbank_output_dir <- file.path(
+    library_dir,
+    "MassBank"
+)
+
+if (!dir.exists(massbank_output_dir)) {
+    dir.create(
+        massbank_output_dir,
+        recursive = TRUE,
+        showWarnings = FALSE
+    )
+}
+
+massbank_test <- massbank_library[1]
+
+massbank_test_file <- file.path(
+    massbank_output_dir,
+    "HUMAN_Ring_Trial_test.txt"
+)
+
+export(
+    MsBackendMassbank(),
+    massbank_test,
+    file = massbank_test_file,
+    mapping = massbank_mapping
+)
+
+stopifnot(
+    file.exists(massbank_test_file),
+    file.info(massbank_test_file)$size > 0
+)
+
+```
+
+```{r}
+
+# Inspect the generated record
+
+massbank_test_lines <- readLines(
+    massbank_test_file,
+    warn = FALSE
+)
+
+cat(
+    paste(massbank_test_lines, collapse = "\n"),
+    "\n"
+)
+
+# Check important tags in the actual output
+
+massbank_expected_tags <- c(
+    "ACCESSION:",
+    "RECORD_TITLE:",
+    "DATE:",
+    "AUTHORS:",
+    "LICENSE:",
+    "CH$NAME:",
+    "CH$COMPOUND_CLASS:",
+    "CH$FORMULA:",
+    "CH$EXACT_MASS:",
+    "CH$SMILES:",
+    "CH$IUPAC:",
+    "AC$INSTRUMENT:",
+    "AC$INSTRUMENT_TYPE:",
+    "AC$MASS_SPECTROMETRY: MS_TYPE",
+    "AC$MASS_SPECTROMETRY: ION_MODE",
+    "PK$SPLASH:",
+    "PK$NUM_PEAK:",
+    "PK$PEAK:"
+)
+
+massbank_tag_qc <- data.frame(
+    tag = massbank_expected_tags,
+    present = vapply(
+        massbank_expected_tags,
+        function(tag) {
+            any(startsWith(massbank_test_lines, tag))
+        },
+        logical(1)
+    )
+)
+
+print(massbank_tag_qc)
+
+if (!all(massbank_tag_qc$present)) {
+    warning(
+        "Some expected tags were not found in the test export. ",
+        "Inspect the mapping and the generated record."
+    )
+}
+
+```
+
+```{r, include=FALSE}
+
+# Remove unnecessary values/objects previously created
+
+rm(massbank_test, massbank_test_file, massbank_test_lines, massbank_expected_tags, massbank_tag_qc)
+
+```
+
+## Export the complete library
+
+```{r}
+
+massbank_file <- file.path(
+    massbank_output_dir,
+    "HUMAN_Ring_Trial_MassBank.txt"
+)
+
+export(
+    MsBackendMassbank(),
+    massbank_library,
+    file = massbank_file,
+    mapping = massbank_mapping
+)
+
+stopifnot(
+    file.exists(massbank_file),
+    file.info(massbank_file)$size > 0
+)
+
+message(
+    "MassBank export written to: ",
+    normalizePath(massbank_file)
+)
+
+```
